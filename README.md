@@ -74,6 +74,36 @@ airflow standalone            # then enable the metadata_driven_etl DAG
   so the scheduler stays light and the same loader runs unchanged from
   a shell, a DAG, or (with a different operator) ADF/Databricks.
 
+## Operations: reruns, backfills and watermark resets
+
+- **Re-running a failed table** — clear the failed task in the Airflow
+  UI (or `airflow tasks clear metadata_driven_etl -t <table>_load`) and
+  the chain re-runs from that task. Re-running a load is safe: the
+  Delta `MERGE` makes re-applying the same batch a no-op in effect,
+  so a retry never duplicates rows.
+- **Backfill / reprocess history** — there is no "rewind" flag: the
+  watermark is the target's own `max(watermark_column)`, so an
+  incremental load can only move forward. To reprocess a table from
+  scratch, delete its Delta target (or point the config at a fresh
+  `target_path`) and re-run the chain; with no target the loader
+  starts at the 1970-01-01 epoch and extracts every source row, and
+  the `MERGE` inserts them all. Full-load tables need no reset — they
+  overwrite on every run.
+- **A load that wrote nothing** — a successful-looking run that moved
+  zero rows is caught by the post-load gate, which checks the target
+  row count and null keys after the merge. If it trips, check the
+  source extract first: an empty or stale extract is the usual cause,
+  and the pre-load gate only fails on a *missing* extract, not a stale
+  one.
+- **Config errors fail at parse time, not mid-run** — the DAG calls
+  `validate_tables()` while parsing, so a bad `load_type`, a missing
+  `primary_keys` entry or a malformed `tables.json` shows up as a DAG
+  import error. Fix the config and the DAG re-parses; no task has
+  started by then, so nothing is half-loaded.
+- **One table at a time** — chains are independent per table, so
+  clearing or re-running `orders` never touches `products`; a bad
+  extract fails its own chain while the others still load.
+
 ## Layout
 
 ```
