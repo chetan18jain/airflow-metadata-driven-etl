@@ -103,6 +103,12 @@ airflow standalone            # then enable the metadata_driven_etl DAG
 - **One table at a time** — chains are independent per table, so
   clearing or re-running `orders` never touches `products`; a bad
   extract fails its own chain while the others still load.
+- **An unknown `--table` fails, it does not no-op** — both the loader
+  and the gates resolve `--table` through `select_tables()` before
+  Spark starts. A typo'd or renamed table raises `ConfigError`
+  listing the configured names, instead of matching nothing, exiting
+  0, and letting Airflow mark a load that never ran as successful
+  (with the post-load gate then re-checking yesterday's target).
 
 ## Layout
 
@@ -111,4 +117,5 @@ config/tables.json           table metadata (the framework input)
 dags/metadata_etl_dag.py     DAG generated from the config
 src/incremental_load.py      watermark extract + Delta MERGE loader
 src/quality_gates.py         pre/post load checks
+src/config_validation.py     tables.json contract + table selection
 ```

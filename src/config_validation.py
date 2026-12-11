@@ -81,3 +81,25 @@ def validate_tables(tables) -> list:
                 f"{name}: not_null_columns must be a list, got {not_null!r}")
 
     return tables
+
+
+def select_tables(tables, name=None) -> list:
+    """Return all tables, or just the one named ``name``.
+
+    An unknown name raises ConfigError listing the configured tables.
+    Both entry points used to filter with ``if args.table and
+    cfg["name"] != args.table: continue``, so a typo'd ``--table``
+    (or a table renamed in tables.json but not in the caller) matched
+    nothing, ran nothing, and still exited 0 — Airflow marked the
+    load task successful while no data moved, and the post-load gate
+    then happily re-checked yesterday's target. Selecting must fail
+    loudly instead of silently succeeding as a no-op.
+    """
+    if name is None:
+        return list(tables)
+    selected = [cfg for cfg in tables if cfg["name"] == name]
+    if not selected:
+        known = ", ".join(sorted(cfg["name"] for cfg in tables))
+        raise ConfigError(
+            f"unknown table {name!r} (configured tables: {known})")
+    return selected

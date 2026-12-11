@@ -13,7 +13,7 @@ the Airflow DAG (one call per table config) and is runnable standalone:
 """
 import argparse, json
 from datetime import date, datetime
-from config_validation import validate_tables
+from config_validation import select_tables, validate_tables
 from delta.tables import DeltaTable
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
@@ -170,12 +170,16 @@ def main():
     parser.add_argument("--table", default=None,
                         help="only this table (default: all)")
     args = parser.parse_args()
+    # Select before starting Spark: an unknown --table fails fast with
+    # the configured names instead of exiting 0 having loaded nothing
+    # (see select_tables), and a bad config never pays Spark startup.
+    tables = select_tables(load_config(args.config), args.table)
     spark = get_spark("metadata-incremental-load")
-    for cfg in load_config(args.config):
-        if args.table and cfg["name"] != args.table:
-            continue
-        load_table(spark, cfg)
-    spark.stop()
+    try:
+        for cfg in tables:
+            load_table(spark, cfg)
+    finally:
+        spark.stop()
 
 if __name__ == "__main__":
     main()

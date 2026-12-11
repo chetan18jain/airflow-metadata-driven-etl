@@ -11,6 +11,7 @@ Runnable standalone:
 """
 import argparse, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config_validation import select_tables
 from incremental_load import get_spark, load_config, read_source
 from pyspark.sql import functions as F
 
@@ -55,12 +56,13 @@ def main():
     parser.add_argument("--phase", choices=["pre", "post"], default="post")
     parser.add_argument("--table", default=None)
     args = parser.parse_args()
+    # Same loud failure as the loader: an unknown --table must not
+    # exit 0 having checked nothing (see select_tables).
+    tables = select_tables(load_config(args.config), args.table)
     spark = get_spark("metadata-quality-gates")
     try:
         check = pre_load_check if args.phase == "pre" else post_load_check
-        for cfg in load_config(args.config):
-            if args.table and cfg["name"] != args.table:
-                continue
+        for cfg in tables:
             check(spark, cfg)
     finally:
         # A failed gate used to leave the session running (spark.stop()
