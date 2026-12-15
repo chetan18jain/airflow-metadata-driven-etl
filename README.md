@@ -99,7 +99,13 @@ airflow standalone            # then enable the metadata_driven_etl DAG
   `validate_tables()` while parsing, so a bad `load_type`, a missing
   `primary_keys` entry or a malformed `tables.json` shows up as a DAG
   import error. Fix the config and the DAG re-parses; no task has
-  started by then, so nothing is half-loaded.
+  started by then, so nothing is half-loaded. Validation also rejects
+  unknown fields (a typo'd `min_row` would otherwise be silently
+  ignored while the gate used its default), duplicate or empty
+  `primary_keys` / `not_null_columns` entries, a boolean `min_rows`
+  (`true` is an `int` in Python and would silently mean 1), and a
+  `target_path` equal to `source_path` (a full load would overwrite
+  the extract it just read).
 - **One table at a time** — chains are independent per table, so
   clearing or re-running `orders` never touches `products`; a bad
   extract fails its own chain while the others still load.
