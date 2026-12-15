@@ -21,6 +21,13 @@ NAME_PATTERN = re.compile(r"^[A-Za-z0-9_]+$")
 LOAD_TYPES = ("incremental", "full")
 REQUIRED_FIELDS = ("name", "source_path", "target_path", "load_type",
                    "primary_keys")
+# Every field any consumer reads. Anything else is rejected: a typo'd
+# optional field ("min_row", "watermark_colum", "not_null_column")
+# would otherwise be silently ignored and the gate/loader would fall
+# back to its default while the config LOOKS like it set the value.
+KNOWN_FIELDS = frozenset(REQUIRED_FIELDS) | {
+    "source_format", "watermark_column", "min_rows",
+    "not_null_columns"}
 
 
 class ConfigError(ValueError):
@@ -45,6 +52,33 @@ def validate_tables(tables) -> list:
             if field not in entry:
                 raise ConfigError(f"{name}: missing required field '{field}'")
 
+        unknown = sorted(set(entry) - KNOWN_FIELDS)
+        if unknown:
+            raise ConfigError(
+                f"{name}: unknown field(s) {unknown} (known fields: "
+                f"{sorted(KNOWN_FIELDS)}; a typo'd optional field "
+                "would otherwise be silently ignored)")
+
+        for field in ("source_path", "target_path"):
+            if not isinstance(entry[field], str) or not entry[field].strip():
+                raise ConfigError(
+                    f"{name}: {field} must be a non-empty string, "
+                    f"got {entry[field]!r}")
+        # A full load overwrites target_path; pointing it at the
+        # source would destroy the extract it just read, and an
+        # incremental MERGE into its own source corrupts the input
+        # for every later run. Trailing slashes do not make them
+        # different locations.
+        if entry["source_path"].rstrip("/") == entry["target_path"].rstrip("/"):
+            raise ConfigError(
+                f"{name}: source_path and target_path are the same "
+                f"location ({entry['source_path']!r})")
+        source_format = entry.get("source_format", "csv")
+        if not isinstance(source_format, str) or not source_format.strip():
+            raise ConfigError(
+                f"{name}: source_format must be a non-empty string, "
+                f"got {source_format!r}")
+
         if not isinstance(name, str) or not NAME_PATTERN.match(name):
             raise ConfigError(
                 f"{name!r}: name must be letters/digits/underscore only "
@@ -64,21 +98,39 @@ def validate_tables(tables) -> list:
             raise ConfigError(
                 f"{name}: incremental load requires a watermark_column")
 
-        keys = entry["primary_keys"]
-        if not isinstance(keys, list) or not keys:
+        # Column-name lists: every entry must be a non-empty string
+        # with no duplicates. A duplicate primary key makes the MERGE
+        # condition repeat a term; an empty/non-string entry only
+        # fails deep inside Spark with an unresolved-column error
+        # that never mentions the config.
+        for field in ("primary_keys", "not_null_columns"):
+            cols = entry.get(field, [] if field == "not_null_columns" else None)
+            if not isinstance(cols, list) or (field == "primary_keys" and not cols):
+                raise ConfigError(
+                    f"{name}: {field} must be a "
+                    f"{'non-empty ' if field == 'primary_keys' else ''}list")
+            if any(not isinstance(c, str) or not c.strip() for c in cols):
+                raise ConfigError(
+                    f"{name}: {field} entries must be non-empty "
+                    f"strings, got {cols!r}")
+            if len(set(cols)) != len(cols):
+                raise ConfigError(
+                    f"{name}: {field} has duplicate entries: {cols!r}")
+
+        watermark = entry.get("watermark_column")
+        if watermark is not None and (
+                not isinstance(watermark, str) or not watermark.strip()):
             raise ConfigError(
-                f"{name}: primary_keys must be a non-empty list")
+                f"{name}: watermark_column must be a non-empty string "
+                f"or null, got {watermark!r}")
 
         min_rows = entry.get("min_rows", 1)
-        if not isinstance(min_rows, int) or min_rows < 0:
+        # bool is a subclass of int: min_rows: true would pass a plain
+        # isinstance check and silently mean min_rows=1.
+        if isinstance(min_rows, bool) or not isinstance(min_rows, int) or min_rows < 0:
             raise ConfigError(
                 f"{name}: min_rows must be a non-negative integer, "
                 f"got {min_rows!r}")
-
-        not_null = entry.get("not_null_columns", [])
-        if not isinstance(not_null, list):
-            raise ConfigError(
-                f"{name}: not_null_columns must be a list, got {not_null!r}")
 
     return tables
 
