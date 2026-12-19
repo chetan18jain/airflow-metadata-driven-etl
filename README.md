@@ -103,9 +103,13 @@ airflow standalone            # then enable the metadata_driven_etl DAG
   unknown fields (a typo'd `min_row` would otherwise be silently
   ignored while the gate used its default), duplicate or empty
   `primary_keys` / `not_null_columns` entries, a boolean `min_rows`
-  (`true` is an `int` in Python and would silently mean 1), and a
+  (`true` is an `int` in Python and would silently mean 1), a
   `target_path` equal to `source_path` (a full load would overwrite
-  the extract it just read).
+  the extract it just read), and two tables sharing one
+  `target_path` (the independent chains would overwrite / `MERGE`
+  into each other's Delta table and both post-load gates would pass
+  on whichever wrote last — the usual cause is a copy-pasted config
+  entry that kept the old target).
 - **One table at a time** — chains are independent per table, so
   clearing or re-running `orders` never touches `products`; a bad
   extract fails its own chain while the others still load.
