@@ -34,6 +34,13 @@ class ConfigError(ValueError):
     """Raised when a tables.json entry breaks the metadata contract."""
 
 
+def _normalise_path(path: str) -> str:
+    """Path identity for comparisons: surrounding whitespace and
+    trailing slashes do not make two spellings different locations
+    (``data/target/orders/`` is ``data/target/orders``)."""
+    return path.strip().rstrip("/") or "/"
+
+
 def validate_tables(tables) -> list:
     """Validate the parsed 'tables' list; return it unchanged if valid.
 
@@ -43,6 +50,7 @@ def validate_tables(tables) -> list:
         raise ConfigError("config must contain a non-empty 'tables' list")
 
     seen_names = set()
+    seen_targets = {}   # normalised target_path -> owning table name
     for entry in tables:
         if not isinstance(entry, dict):
             raise ConfigError(f"table entry must be an object, got {entry!r}")
@@ -69,10 +77,29 @@ def validate_tables(tables) -> list:
         # incremental MERGE into its own source corrupts the input
         # for every later run. Trailing slashes do not make them
         # different locations.
-        if entry["source_path"].rstrip("/") == entry["target_path"].rstrip("/"):
+        if (_normalise_path(entry["source_path"])
+                == _normalise_path(entry["target_path"])):
             raise ConfigError(
                 f"{name}: source_path and target_path are the same "
                 f"location ({entry['source_path']!r})")
+        # Two tables writing ONE target is the cross-table version of
+        # the same bug, and nothing caught it: duplicate NAMES were
+        # rejected, duplicate targets were not. The chains are
+        # independent and run in parallel, so a full load would
+        # overwrite the other table's rows, two incremental loads
+        # would MERGE into one Delta table (each reading the other's
+        # max watermark, so rows get skipped), and both post-load
+        # gates would pass on whichever table wrote last. A copy-
+        # pasted config entry that kept the old target_path is the
+        # usual cause — reject it at parse time, naming both tables.
+        target = _normalise_path(entry["target_path"])
+        if target in seen_targets:
+            raise ConfigError(
+                f"{name}: target_path {entry['target_path']!r} is "
+                f"already the target of table "
+                f"{seen_targets[target]!r} — two chains writing one "
+                "Delta table overwrite / merge into each other")
+        seen_targets[target] = name
         source_format = entry.get("source_format", "csv")
         if not isinstance(source_format, str) or not source_format.strip():
             raise ConfigError(
