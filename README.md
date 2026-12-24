@@ -12,7 +12,7 @@ config/tables.json                 dags/metadata_etl_dag.py
 { name, source, target,      --->  for each table, generate:
   watermark_column,                  pre_load_gate  (source present, non-empty)
   primary_keys, load_type }          load           (src/incremental_load.py)
-                                     post_load_gate (row count, null keys)
+                                     post_load_gate (rows, null + duplicate keys)
 ```
 
 Each table config declares:
@@ -110,6 +110,17 @@ airflow standalone            # then enable the metadata_driven_etl DAG
   into each other's Delta table and both post-load gates would pass
   on whichever wrote last — the usual cause is a copy-pasted config
   entry that kept the old target).
+- **Duplicate primary keys fail the post-load gate** — row-count and
+  null checks cannot see them, and a full load overwrites the target
+  with whatever the extract held (that path has no dedupe), so a
+  duplicated key in the extract used to land silently and only
+  surface later, when an incremental `MERGE` matched multiple target
+  rows per source key — or never, while downstream counts
+  double-counted the key. The gate now groups the target by
+  `primary_keys` and fails, naming how many keys are duplicated and
+  the worst repeat count, reported together with any row/null
+  failures. Repeated NULL keys count as duplicates too (grouping
+  puts them in one group), even if `not_null_columns` omits the key.
 - **One table at a time** — chains are independent per table, so
   clearing or re-running `orders` never touches `products`; a bad
   extract fails its own chain while the others still load.
