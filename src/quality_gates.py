@@ -2,9 +2,10 @@
 
 Pre-load gates check the source extract exists and is non-empty;
 Post-load gates check the Delta target with a SINGLE aggregation
-(row count + one null count per key column, one Spark action) and
-report every failing column together, instead of one filter/count
-per column that stopped at the first failure.
+(row count + one null count per key column, one Spark action) plus
+a duplicate-primary-key check, and report every failure together,
+instead of one filter/count per column that stopped at the first
+failure.
 
 Runnable standalone:
   python src/quality_gates.py --config config/tables.json --phase post
@@ -17,6 +18,19 @@ from pyspark.sql import functions as F
 
 class QualityGateError(Exception):
     pass
+
+def duplicate_key_failure(duplicate_keys, worst_count, primary_keys):
+    """Failure message for duplicated primary keys, or None — pure.
+
+    ``duplicate_keys`` is how many distinct key values appear more
+    than once in the target and ``worst_count`` the largest repeat
+    count (None when there are no duplicates, as max() over an
+    empty set is NULL).
+    """
+    if not duplicate_keys:
+        return None
+    return (f"{duplicate_keys} duplicated primary key(s) "
+            f"{primary_keys} (worst key appears {worst_count} times)")
 
 def pre_load_check(spark, cfg: dict) -> None:
     if not os.path.exists(cfg["source_path"]):
@@ -46,6 +60,27 @@ def post_load_check(spark, cfg: dict) -> None:
         nulls = result[col]
         if nulls:
             failures.append(f"{nulls} nulls in {col}")
+    # Duplicate primary keys passed this gate silently: row count
+    # and null checks cannot see them. A full load overwrites the
+    # target with whatever the extract held (no dedupe on that
+    # path), and an incremental target can inherit duplicates from
+    # before the batch dedupe existed — either way every later
+    # MERGE then matches multiple target rows per source key and
+    # fails, and downstream counts double-count the key until it
+    # does. groupBy puts NULL keys in one group, so repeated NULL
+    # keys are caught here too, even when not_null_columns omits
+    # the key. One extra aggregation, still reported together
+    # with the failures above.
+    keys = cfg["primary_keys"]
+    dup = (target.groupBy(*keys)
+           .agg(F.count("*").alias("__n"))
+           .filter(F.col("__n") > 1)
+           .agg(F.count("*").alias("__dup_keys"),
+                F.max("__n").alias("__worst"))
+           .first())
+    failure = duplicate_key_failure(dup["__dup_keys"], dup["__worst"], keys)
+    if failure:
+        failures.append(failure)
     if failures:
         raise QualityGateError(f"{cfg['name']}: " + "; ".join(failures))
     print(f"[gate:post] {cfg['name']} OK ({rows} target rows)")
