@@ -38,7 +38,9 @@ payments_post_load_gate` appears automatically. Nothing else changes.
 
 1. Reads the target's current `max(watermark_column)` (epoch for a new
    table).
-2. Extracts source rows with a greater watermark.
+2. Extracts source rows with a greater watermark. Rows whose
+   watermark is NULL fail the load instead of being skipped (see
+   Operations).
 3. `MERGE`s on the primary keys — matched rows update, new rows
    insert. Re-running the same batch is a no-op in effect, so loads
    are **idempotent** and safe to retry from Airflow.
@@ -121,6 +123,15 @@ airflow standalone            # then enable the metadata_driven_etl DAG
   the worst repeat count, reported together with any row/null
   failures. Repeated NULL keys count as duplicates too (grouping
   puts them in one group), even if `not_null_columns` omits the key.
+- **NULL-watermark rows fail the load, they are not skipped** —
+  `NULL > watermark` is NULL, not true, so a source row with a NULL
+  `updated_at` could never pass the extract filter: it was dropped
+  on every run, forever, and the post-load gate could not see it
+  because it checks the target for NULLs and the row never arrived
+  there. The loader now includes NULL-watermark rows in the extract,
+  counts them in one aggregation over the cached extract, and fails
+  before the `MERGE` naming the count, so the extract gets fixed
+  instead of undated records vanishing while every gate passes.
 - **One table at a time** — chains are independent per table, so
   clearing or re-running `orders` never touches `products`; a bad
   extract fails its own chain while the others still load.
