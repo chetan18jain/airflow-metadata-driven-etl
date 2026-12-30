@@ -76,6 +76,26 @@ def current_watermark(spark, cfg: dict) -> datetime:
            .agg(F.max(cfg["watermark_column"]).alias("wm")).first())
     return normalize_watermark(row["wm"])
 
+def null_watermark_failure(name, column, null_count):
+    """Failure message for NULL-watermark source rows, or None — pure.
+
+    ``NULL > watermark`` is NULL, not true, so a source row whose
+    watermark column is NULL can never pass the extract filter: it
+    is dropped on every run, forever, with no error anywhere. The
+    post-load gate cannot see it either — it checks the TARGET for
+    NULLs, and the row never arrives there — so a table can pass
+    every gate while silently losing every undated record. The
+    loader therefore counts NULL-watermark rows in the extract and
+    fails before the MERGE, naming the count, so the extract gets
+    fixed instead of the rows vanishing.
+    """
+    if not null_count:
+        return None
+    return (f"{name}: {null_count} source row(s) have a NULL "
+            f"{column}; NULL > watermark is never true, so they "
+            f"would be silently skipped on every run — fix the "
+            f"extract instead of loading around them")
+
 def dedupe_batch(batch, cfg):
     """Dedupe a batch on the primary keys, keeping the LATEST row per key.
 
@@ -143,22 +163,39 @@ def load_table(spark, cfg: dict) -> None:
     # the explicit cast makes the intent hold even if the value ever
     # arrives as a string — the old code compared the column against a
     # bare string literal and relied on Spark's implicit cast.
-    batch = source.filter(
-        F.col(cfg["watermark_column"])
-        > F.lit(watermark).cast("timestamp"))
-    batch = dedupe_batch(batch, cfg)
-    # Persist, then count ONCE: the old code ran batch.isEmpty() and then
-    # batch.count() inside merge_into_target — two extra full actions
-    # over the deduped batch. The MERGE now reads from the cache.
-    batch = batch.persist()
+    # Include NULL-watermark rows in the extract so they can be
+    # counted and failed on (see null_watermark_failure) instead of
+    # being filtered out invisibly by the > comparison. Persisting
+    # the extract means the null count and the dedupe below share
+    # one source scan.
+    watermark_col = F.col(cfg["watermark_column"])
+    extract = source.filter(
+        watermark_col.isNull()
+        | (watermark_col > F.lit(watermark).cast("timestamp"))).persist()
     try:
-        batch_count = batch.count()
-        if batch_count == 0:
-            print(f"{cfg['name']}: no rows after watermark {watermark}")
-            return
-        merge_into_target(spark, batch, cfg, batch_count)
+        null_count = extract.agg(
+            F.sum(watermark_col.isNull().cast("int")).alias("nulls")
+        ).first()["nulls"] or 0
+        failure = null_watermark_failure(
+            cfg["name"], cfg["watermark_column"], null_count)
+        if failure:
+            raise ValueError(failure)
+        batch = dedupe_batch(extract, cfg)
+        # Persist, then count ONCE: the old code ran batch.isEmpty() and
+        # then batch.count() inside merge_into_target — two extra full
+        # actions over the deduped batch. The MERGE now reads from the
+        # cache.
+        batch = batch.persist()
+        try:
+            batch_count = batch.count()
+            if batch_count == 0:
+                print(f"{cfg['name']}: no rows after watermark {watermark}")
+                return
+            merge_into_target(spark, batch, cfg, batch_count)
+        finally:
+            batch.unpersist()
     finally:
-        batch.unpersist()
+        extract.unpersist()
 
 def load_config(path: str) -> list:
     with open(path, encoding="utf-8") as fh:
